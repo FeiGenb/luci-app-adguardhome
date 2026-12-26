@@ -1,0 +1,12 @@
+#!/bin/sh
+
+# [意图] fw4 reload 后只重建仍处于 redirect 模式且已启用的规则。
+# 用 POSIX 测试，避免 BusyBox ash 不支持 test 的 == / -a。
+AGH_SECTION="$(uci show adguardhome 2>/dev/null | sed -n 's/^adguardhome\.\([^.]*\)=adguardhome$/\1/p' | head -n 1)"
+[ -n "$AGH_SECTION" ] || AGH_SECTION=config
+AdGuardHome_enable="$(uci -q get "adguardhome.$AGH_SECTION.enabled")"
+redirect="$(uci -q get "adguardhome.$AGH_SECTION.redirect")"
+
+if [ "$AdGuardHome_enable" = "1" ] && [ "$redirect" = "redirect" ]; then
+	/etc/init.d/adguardhome do_redirect 1
+fi

@@ -1,0 +1,1225 @@
+#!/bin/sh /etc/rc.common
+#
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# AdGuard Home init script for OpenWrt.
+# [意图] 上游 1.0.x 的 procd/jail/capabilities 骨架 + 本仓库的
+# redirect / exchange / dnsmasq-upstream / hashpass / crontab 兼容逻辑。
+# [约束] UCI section 必须保持 `adguardhome.config`；redirect 状态用
+# old_redirect/old_port/old_enabled 三个运行时字段记录最后一次应用结果。
+
+# matches dnsmasq
+START=19
+# stops before networking stops
+STOP=89
+
+PROG=/usr/bin/AdGuardHome
+USE_PROCD=1
+CONFIGURATION=adguardhome
+CRON_FILE=/etc/crontabs/root
+
+# UCI section 名解析 / resolve the UCI section name.
+# [意图] 已装机器上 /etc/config/adguardhome 属 conffiles，升级不覆盖；保留
+# 用户改过 section 名的兼容性，默认仍是 config。
+agh_section() {
+	local s
+	s="$(uci show adguardhome 2>/dev/null | sed -n 's/^adguardhome\.\([^.]*\)=adguardhome$/\1/p' | head -1)"
+	printf '%s' "${s:-config}"
+}
+AGH_SECTION="$(agh_section)"
+
+extra_command "do_redirect" "0 or 1"
+extra_command "testbackup" "backup or restore"
+extra_command "test_crontab"
+extra_command "force_reload"
+extra_command "isrunning"
+
+# ---------------------------------------------------------------------------
+# YAML helpers
+# [意图] AdGuardHome 的 YAML 是用户数据，不能用宽泛 sed 改写；这里按顶层
+# section / 缩进 key 精确匹配，写回时用 cat 保留 inode 权限与属主。
+# ---------------------------------------------------------------------------
+
+yaml_get_section_value() {
+	local file="$1" section="$2" key="$3"
+	[ -f "$file" ] || return 0
+	awk -v section="$section" -v key="$key" '
+		function trim(v) { sub(/^[ \t\r\n]+/, "", v); sub(/[ \t\r\n]+$/, "", v); return v }
+		BEGIN { in_sec = 0 }
+		/^[ \t]*#/ { next }
+		/^[A-Za-z0-9_.-]+:/ {
+			if ($0 ~ "^" section ":[ \t]*($|#)") in_sec = 1
+			else in_sec = 0
+			next
+		}
+		in_sec {
+			if ($0 ~ "^[ \t]+" key ":[ \t]*") {
+				line = $0
+				sub(/^[ \t]+[^:]+:[ \t]*/, "", line)
+				sub(/[ \t]*#.*$/, "", line)
+				line = trim(line)
+				if (line ~ /^".*"$/ || line ~ /^'\''.*'\''$/)
+					line = substr(line, 2, length(line) - 2)
+				print line
+				exit
+			}
+		}
+	' "$file"
+}
+
+yaml_get_top_value() {
+	local file="$1" key="$2"
+	[ -f "$file" ] || return 0
+	awk -v key="$key" '
+		function trim(v) { sub(/^[ \t\r\n]+/, "", v); sub(/[ \t\r\n]+$/, "", v); return v }
+		/^[ \t]*#/ { next }
+		$0 ~ "^" key ":[ \t]*" {
+			line = $0
+			sub("^" key ":[ \t]*", "", line)
+			sub(/[ \t]*#.*$/, "", line)
+			line = trim(line)
+			if (line ~ /^".*"$/ || line ~ /^'\''.*'\''$/)
+				line = substr(line, 2, length(line) - 2)
+			print line
+			exit
+		}
+	' "$file"
+}
+
+yaml_set_section_value() {
+	local file="$1" section="$2" key="$3" value="$4"
+	local tmp="${file}.tmp.$$"
+	local rc
+	[ -f "$file" ] || return 1
+	awk -v section="$section" -v key="$key" -v value="$value" '
+		function trim(v) { sub(/^[ \t\r\n]+/, "", v); sub(/[ \t\r\n]+$/, "", v); return v }
+		BEGIN { in_sec = 0; done = 0 }
+		/^[ \t]*#/ { print; next }
+		/^[A-Za-z0-9_.-]+:/ {
+			if ($0 ~ "^" section ":[ \t]*($|#)") in_sec = 1
+			else in_sec = 0
+			print
+			next
+		}
+		{
+			if (in_sec && !done && $0 ~ "^[ \t]+" key ":[ \t]*") {
+				match($0, /^[ \t]+/)
+				indent = substr($0, RSTART, RLENGTH)
+				print indent key ": " value
+				done = 1
+				next
+			}
+			print
+		}
+		END { if (!done) exit 1 }
+	' "$file" > "$tmp"
+	rc=$?
+	if [ "$rc" = 0 ]; then
+		cat "$tmp" > "$file" || rc=1
+	fi
+	rm -f "$tmp"
+	return "$rc"
+}
+
+yaml_set_user_password() {
+	local file="$1" value="$2"
+	local tmp="${file}.tmp.$$"
+	local rc
+	[ -f "$file" ] || return 1
+	awk -v value="$value" '
+		BEGIN { in_users = 0; done = 0 }
+		/^[ \t]*#/ { print; next }
+		/^[A-Za-z0-9_.-]+:/ {
+			if ($0 ~ "^users:[ \t]*($|#)") in_users = 1
+			else in_users = 0
+			print
+			next
+		}
+		{
+			if (in_users && !done && $0 ~ "^[ \t]+password:[ \t]*") {
+				match($0, /^[ \t]+/)
+				indent = substr($0, RSTART, RLENGTH)
+				print indent "password: " value
+				done = 1
+				next
+			}
+			print
+		}
+		END { if (!done) exit 1 }
+	' "$file" > "$tmp"
+	rc=$?
+	if [ "$rc" = 0 ]; then
+		cat "$tmp" > "$file" || rc=1
+	fi
+	rm -f "$tmp"
+	return "$rc"
+}
+
+yaml_get_dns_port() {
+	yaml_get_section_value "$1" dns port
+}
+
+yaml_set_dns_port() {
+	yaml_set_section_value "$1" dns port "$2"
+}
+
+# [意图] 1.0.2 在 bind_hosts 只有 0.0.0.0 且启动早于 IPv6 接口就绪时只监听
+# IPv4；显式补 :: 可保证开机即双栈，同时不改用户显式绑定单个 IPv4 的配置。
+# [Intent] AGH 1.0.2 may bind IPv4 only when started before IPv6 is ready;
+# add :: explicitly for boot-time dual-stack while preserving explicit IPv4 binds.
+yaml_ensure_ipv6_bind() {
+	local file="$1" tmp="${file}.tmp.$$" rc
+	[ -f "$file" ] || return 0
+	[ -e /proc/net/if_inet6 ] || return 0
+	[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" ] && return 0
+	awk '
+		function trim(v) { sub(/^[ \t\r\n]+/, "", v); sub(/[ \t\r\n]+$/, "", v); return v }
+		function item_value(v) {
+			sub(/^[ \t]*-[ \t]+/, "", v)
+			sub(/[ \t]*#.*$/, "", v)
+			v = trim(v)
+			gsub(/["\047]/, "", v)
+			gsub(/^\[|\]$/, "", v)
+			return v
+		}
+		BEGIN { in_dns = 0; changed = 0 }
+		/^[ \t]*#/ { print; next }
+		/^[A-Za-z0-9_.-]+:/ {
+			if ($0 ~ /^dns:[ \t]*($|#)/) in_dns = 1
+			else in_dns = 0
+			print
+			next
+		}
+		in_dns && /^[ \t]+bind_hosts:[ \t]*($|#)/ {
+			match($0, /^[ \t]+/)
+			keyindent = substr($0, RSTART, RLENGTH)
+			itemindent = keyindent "  "
+			print
+			n = 0; has4 = 0; has6 = 0
+			while ((getline line) > 0) {
+				if (line ~ /^[ \t]*-[ \t]+/) {
+					n++
+					buf[n] = line
+					if (n == 1) {
+						match(line, /^[ \t]*/)
+						itemindent = substr(line, RSTART, RLENGTH)
+					}
+					v = item_value(line)
+					if (v == "0.0.0.0") has4 = 1
+					if (v == "::") has6 = 1
+				} else {
+					if (line ~ /^[A-Za-z0-9_.-]+:/ && line !~ /^dns:[ \t]*($|#)/) in_dns = 0
+					for (i = 1; i <= n; i++) print buf[i]
+					if (has4 && !has6) {
+						print itemindent "- \"::\""
+						changed = 1
+					}
+					print line
+					next
+				}
+			}
+			for (i = 1; i <= n; i++) print buf[i]
+			if (has4 && !has6) {
+				print itemindent "- \"::\""
+				changed = 1
+			}
+			next
+		}
+		{ print }
+		END { exit changed ? 10 : 0 }
+	' "$file" > "$tmp"
+	rc=$?
+	if [ "$rc" = 10 ]; then
+		if cat "$tmp" > "$file"; then
+			rc=0
+		else
+			rc=1
+		fi
+	fi
+	rm -f "$tmp"
+	return "$rc"
+}
+
+# [意图] 1.0.2 用 --web-addr host:port（netip.ParseAddrPort，必须带 host）。
+# 优先 YAML 新版 http.address；旧版回退 bind_host/bind_port；UCI httpport 覆盖端口。
+get_web_addr() {
+	local file="$1" httpport="$2" addr host port
+	addr="$(yaml_get_section_value "$file" http address)"
+	if [ -n "$addr" ]; then
+		case "$addr" in
+			\[*\]:*)
+				host="${addr%\]:*}"
+				host="${host#\[}"
+				port="${addr##*:}"
+				;;
+			*:*)
+				host="${addr%:*}"
+				port="${addr##*:}"
+				;;
+			*)
+				host="$addr"
+				port=""
+				;;
+		esac
+	else
+		host="$(yaml_get_top_value "$file" bind_host)"
+		port="$(yaml_get_top_value "$file" bind_port)"
+	fi
+	[ -n "$host" ] || host=0.0.0.0
+	if [ -n "$httpport" ] && [ "$httpport" != "0" ]; then
+		port="$httpport"
+	fi
+	[ -n "$port" ] || port=3000
+	case "$host" in
+		*:*) host="[$host]" ;;
+	esac
+	printf '%s:%s' "$host" "$port"
+}
+
+# ---------------------------------------------------------------------------
+# DNS / firewall helpers
+# ---------------------------------------------------------------------------
+
+get_ipv4_addrs() {
+	ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+}
+
+get_ipv6_addrs() {
+	ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1
+}
+
+dnsmasq_port_get() {
+	local p
+	p="$(uci -q get dhcp.@dnsmasq[0].port)"
+	[ -n "$p" ] || p=53
+	printf '%s' "$p"
+}
+
+# [意图] redirect / dnsmasq-upstream 需要 dnsmasq 占 53、AGH 用非 53 端口。
+# 旧配置迁移时可能仍是 AGH:53 + dnsmasq:53；选择一个空闲端口，避免服务直接失败。
+choose_alt_dns_port() {
+	local p dns_port
+	dns_port="$(dnsmasq_port_get)"
+	for p in 5553 1745 5353; do
+		[ "$p" = "$dns_port" ] && continue
+		if ! netstat -lnu 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then
+			printf '%s' "$p"
+			return 0
+		fi
+	done
+	printf '%s' 5553
+}
+
+dnsmasq_restart() {
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+dnsmasq_state_save() {
+	local sec="$AGH_SECTION" saved old s
+	saved="$(uci -q get "adguardhome.$sec.old_dnsmasq_saved")"
+	[ "$saved" = "1" ] && return 0
+
+	old="$(uci -q get dhcp.@dnsmasq[0].server)"
+	uci -q delete "adguardhome.$sec.old_dnsmasq_server"
+	for s in $old; do
+		[ -n "$s" ] && uci -q add_list "adguardhome.$sec.old_dnsmasq_server=$s"
+	done
+	uci -q set "adguardhome.$sec.old_dnsmasq_port=$(uci -q get dhcp.@dnsmasq[0].port)"
+	uci -q set "adguardhome.$sec.old_dnsmasq_resolvfile=$(uci -q get dhcp.@dnsmasq[0].resolvfile)"
+	uci -q set "adguardhome.$sec.old_dnsmasq_noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv)"
+	uci -q set "adguardhome.$sec.old_dnsmasq_saved=1"
+	uci -q commit adguardhome
+}
+
+dnsmasq_forward_up() {
+	local port="$1" s
+	case "$port" in
+		''|0|53)
+			logger -t AdGuardHome "dnsmasq-upstream requires a non-53 AdGuard DNS port"
+			return 1
+			;;
+	esac
+
+	dnsmasq_state_save
+
+	uci -q delete dhcp.@dnsmasq[0].server
+	uci -q add_list dhcp.@dnsmasq[0].server="127.0.0.1#$port"
+	uci -q delete dhcp.@dnsmasq[0].resolvfile
+	uci -q set dhcp.@dnsmasq[0].noresolv=1
+	uci -q set dhcp.@dnsmasq[0].port=53
+	uci -q commit dhcp
+	dnsmasq_restart
+}
+
+dnsmasq_forward_down() {
+	local sec="$AGH_SECTION" saved s rf nv op
+	saved="$(uci -q get "adguardhome.$sec.old_dnsmasq_saved")"
+	[ "$saved" = "1" ] || return 0
+
+	uci -q delete dhcp.@dnsmasq[0].server
+	for s in $(uci -q get "adguardhome.$sec.old_dnsmasq_server"); do
+		[ -n "$s" ] && uci -q add_list dhcp.@dnsmasq[0].server="$s"
+	done
+
+	rf="$(uci -q get "adguardhome.$sec.old_dnsmasq_resolvfile")"
+	nv="$(uci -q get "adguardhome.$sec.old_dnsmasq_noresolv")"
+	op="$(uci -q get "adguardhome.$sec.old_dnsmasq_port")"
+	if [ -n "$op" ]; then
+		uci -q set dhcp.@dnsmasq[0].port="$op"
+	else
+		uci -q delete dhcp.@dnsmasq[0].port
+	fi
+	if [ -n "$rf" ]; then
+		uci -q set dhcp.@dnsmasq[0].resolvfile="$rf"
+	else
+		uci -q delete dhcp.@dnsmasq[0].resolvfile
+	fi
+	if [ -n "$nv" ]; then
+		uci -q set dhcp.@dnsmasq[0].noresolv="$nv"
+	else
+		uci -q delete dhcp.@dnsmasq[0].noresolv
+	fi
+
+	uci -q delete "adguardhome.$sec.old_dnsmasq_server"
+	uci -q delete "adguardhome.$sec.old_dnsmasq_port"
+	uci -q delete "adguardhome.$sec.old_dnsmasq_resolvfile"
+	uci -q delete "adguardhome.$sec.old_dnsmasq_noresolv"
+	uci -q set "adguardhome.$sec.old_dnsmasq_saved=0"
+	uci -q commit adguardhome
+	uci -q commit dhcp
+	dnsmasq_restart
+}
+
+agh_is_running() {
+	local binpath binname
+	config_get binpath "$AGH_SECTION" binpath "$PROG"
+	[ -x "$binpath" ] || return 1
+	binname="${binpath##*/}"
+	pgrep "$binname" >/dev/null 2>&1
+}
+
+agh_stop_for_dns() {
+	local binpath binname pids i
+	agh_is_running || return 0
+	config_get binpath "$AGH_SECTION" binpath "$PROG"
+	binname="${binpath##*/}"
+	logger -t AdGuardHome "stopping service to free DNS port 53"
+	procd_kill "$CONFIGURATION" 2>/dev/null
+	i=0
+	while agh_is_running && [ "$i" -lt 5 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if agh_is_running; then
+		pids="$(pgrep "$binname" 2>/dev/null)"
+		[ -n "$pids" ] && kill -TERM $pids 2>/dev/null
+		sleep 1
+		pids="$(pgrep "$binname" 2>/dev/null)"
+		[ -n "$pids" ] && kill -KILL $pids 2>/dev/null
+	fi
+}
+
+# exchange: AdGuardHome 占 53，dnsmasq 让出 53。
+exchange_apply() {
+	local file="$1" ag_port dns_port new_dns
+	ag_port="$(yaml_get_dns_port "$file")"
+	[ -n "$ag_port" ] || ag_port=0
+	dns_port="$(dnsmasq_port_get)"
+
+	if [ "$dns_port" = "53" ]; then
+		new_dns="$ag_port"
+		case "$new_dns" in
+			''|0|53) new_dns=1745 ;;
+		esac
+		yaml_set_dns_port "$file" 53 || return 1
+		uci -q set dhcp.@dnsmasq[0].port="$new_dns"
+		uci -q commit dhcp
+		dnsmasq_restart
+	else
+		# dnsmasq 已经让出 53（可能上一次已是 exchange），只需确保 AGH 配置为 53。
+		if [ "$ag_port" != "53" ]; then
+			yaml_set_dns_port "$file" 53 || return 1
+		fi
+	fi
+	return 0
+}
+
+exchange_cleanup() {
+	local file="$1" dns_port
+	dns_port="$(dnsmasq_port_get)"
+
+	# 若 dnsmasq 已经在 53，说明上一次已清理过；避免把 YAML 错误地改动。
+	if [ "$dns_port" = "53" ]; then
+		local ag_port
+		ag_port="$(yaml_get_dns_port "$file")"
+		if [ "$ag_port" = "53" ]; then
+			yaml_set_dns_port "$file" 1745 || true
+		fi
+		return 0
+	fi
+
+	# dnsmasq 要回 53，先让仍占着 53 的 AGH 停下来。
+	agh_stop_for_dns
+	if [ -f "$file" ]; then
+		yaml_set_dns_port "$file" "$dns_port" || logger -t AdGuardHome "failed to restore YAML DNS port"
+	fi
+	uci -q set dhcp.@dnsmasq[0].port=53
+	uci -q commit dhcp
+	dnsmasq_restart
+}
+
+legacy_iptables_cleanup() {
+	local port="$1" ip
+	[ -n "$port" ] || return 0
+	command -v iptables >/dev/null 2>&1 || return 0
+	for ip in $(get_ipv4_addrs); do
+		iptables -t nat -D PREROUTING -p udp -d "$ip" --dport 53 -j REDIRECT --to-ports "$port" 2>/dev/null
+		iptables -t nat -D PREROUTING -p tcp -d "$ip" --dport 53 -j REDIRECT --to-ports "$port" 2>/dev/null
+	done
+	command -v ip6tables >/dev/null 2>&1 || return 0
+	for ip in $(get_ipv6_addrs); do
+		ip6tables -t nat -D PREROUTING -p udp -d "$ip" --dport 53 -j REDIRECT --to-ports "$port" 2>/dev/null
+		ip6tables -t nat -D PREROUTING -p tcp -d "$ip" --dport 53 -j REDIRECT --to-ports "$port" 2>/dev/null
+	done
+}
+
+nft_apply_rules() {
+	local port="$1" tmp="/tmp/AdGuardHome.nft.$$" ip rc
+	command -v nft >/dev/null 2>&1 || return 1
+	{
+		echo "table inet AGH"
+		echo "delete table inet AGH"
+		echo "table inet AGH {"
+		echo "	chain prerouting {"
+		echo "		type nat hook prerouting priority -150; policy accept;"
+		for ip in $(get_ipv4_addrs); do
+			[ -n "$ip" ] || continue
+			echo "		ip daddr $ip udp dport 53 redirect to :$port"
+			echo "		ip daddr $ip tcp dport 53 redirect to :$port"
+		done
+		for ip in $(get_ipv6_addrs); do
+			[ -n "$ip" ] || continue
+			echo "		ip6 daddr $ip udp dport 53 redirect to :$port"
+			echo "		ip6 daddr $ip tcp dport 53 redirect to :$port"
+		done
+		echo "	}"
+		echo "}"
+	} > "$tmp" || { rm -f "$tmp"; return 1; }
+	nft -f "$tmp"
+	rc=$?
+	rm -f "$tmp"
+	return "$rc"
+}
+
+nft_clear_rules() {
+	command -v nft >/dev/null 2>&1 || return 0
+	nft delete table inet AGH 2>/dev/null
+	return 0
+}
+
+ensure_firewall_include() {
+	local cur_path cur_type cur_reload
+	cur_path="$(uci -q get firewall.AdGuardHome.path)"
+	cur_type="$(uci -q get firewall.AdGuardHome.type)"
+	cur_reload="$(uci -q get firewall.AdGuardHome.reload)"
+	if [ "$cur_path" = "/usr/share/AdGuardHome/firewall.start" ] &&
+	   [ "$cur_type" = "script" ]; then
+		# fw4 不支持 include.reload 选项；旧版遗留时清掉，避免每次 firewall reload 告警。
+		if [ -n "$cur_reload" ]; then
+			uci -q delete firewall.AdGuardHome.reload
+			uci -q commit firewall
+		fi
+		return 0
+	fi
+	uci -q batch <<-EOF
+		delete firewall.AdGuardHome
+		set firewall.AdGuardHome=include
+		set firewall.AdGuardHome.type=script
+		set firewall.AdGuardHome.path=/usr/share/AdGuardHome/firewall.start
+		set firewall.AdGuardHome.fw4_compatible=1
+		commit firewall
+	EOF
+}
+
+remove_firewall_include() {
+	uci -q show firewall.AdGuardHome >/dev/null 2>&1 || return 0
+	uci -q delete firewall.AdGuardHome
+	uci -q commit firewall
+}
+
+redirect_apply() {
+	local port="$1"
+	if [ -z "$port" ] || [ "$port" = "0" ]; then
+		logger -t AdGuardHome "invalid DNS port '$port' for redirect mode"
+		return 1
+	fi
+	legacy_iptables_cleanup "$port"
+	if [ "$port" = "53" ]; then
+		# AGH 本身占 53 时无需劫持，但不能与 dnsmasq 同时监听 53。
+		nft_clear_rules
+		remove_firewall_include
+		if [ "$(dnsmasq_port_get)" = "53" ]; then
+			logger -t AdGuardHome "redirect mode requires a non-53 AdGuard DNS port while dnsmasq uses 53"
+			return 1
+		fi
+		return 0
+	fi
+	nft_apply_rules "$port" || return 1
+	ensure_firewall_include
+	return 0
+}
+
+redirect_cleanup() {
+	local old_port="$1"
+	nft_clear_rules
+	legacy_iptables_cleanup "$old_port"
+	remove_firewall_include
+}
+
+state_set() {
+	local sec="$AGH_SECTION" or="$1" op="$2" oe="$3"
+	if [ "$(uci -q get "adguardhome.$sec.old_redirect")" = "$or" ] &&
+	   [ "$(uci -q get "adguardhome.$sec.old_port")" = "$op" ] &&
+	   [ "$(uci -q get "adguardhome.$sec.old_enabled")" = "$oe" ]; then
+		return 0
+	fi
+	uci -q set "adguardhome.$sec.old_redirect=$or"
+	uci -q set "adguardhome.$sec.old_port=$op"
+	uci -q set "adguardhome.$sec.old_enabled=$oe"
+	uci -q commit adguardhome
+}
+
+do_redirect() {
+	config_load "$CONFIGURATION"
+	_do_redirect "$1"
+}
+
+_do_redirect() {
+	local action="${1:-1}" sec="$AGH_SECTION"
+	local config_file redirect old_redirect old_port old_enabled enabled_bool
+	local want_enabled=0 current_port changed=0
+
+	config_load "$CONFIGURATION"
+	config_get config_file "$sec" config_file "/etc/adguardhome/adguardhome.yaml"
+	config_get redirect "$sec" redirect "none"
+	config_get old_redirect "$sec" old_redirect "none"
+	config_get old_port "$sec" old_port "0"
+	config_get old_enabled "$sec" old_enabled "0"
+	config_get_bool enabled_bool "$sec" enabled 0
+
+	[ "$action" = "1" ] && [ "$enabled_bool" = "1" ] && want_enabled=1
+
+	case "$redirect" in
+		none|redirect|exchange|dnsmasq-upstream) ;;
+		*)
+			logger -t AdGuardHome "unknown redirect mode '$redirect', using none"
+			redirect=none
+			;;
+	esac
+
+	if [ "$want_enabled" = 1 ] && [ ! -s "$config_file" ]; then
+		mkdir -p "$(dirname "$config_file")" 2>/dev/null
+		cp -f /usr/share/AdGuardHome/AdGuardHome_template.yaml "$config_file" 2>/dev/null || return 1
+	fi
+
+	current_port="$(yaml_get_dns_port "$config_file" 2>/dev/null)"
+	[ -n "$current_port" ] || current_port=0
+
+	if [ "$old_redirect" != "$redirect" ] ||
+	   [ "$old_port" != "$current_port" ] ||
+	   [ "$old_enabled" != "$want_enabled" ]; then
+		changed=1
+	fi
+
+	if [ "$changed" = 1 ]; then
+		case "$old_redirect" in
+			redirect) redirect_cleanup "$old_port" ;;
+			exchange) exchange_cleanup "$config_file" ;;
+			dnsmasq-upstream) dnsmasq_forward_down ;;
+		esac
+		current_port="$(yaml_get_dns_port "$config_file" 2>/dev/null)"
+		[ -n "$current_port" ] || current_port=0
+	fi
+
+	if [ "$want_enabled" = 0 ]; then
+		nft_clear_rules
+		remove_firewall_include
+		state_set none 0 0
+		return 0
+	fi
+
+	if [ "$current_port" = "53" ]; then
+		if [ "$redirect" = "redirect" ] && [ "$(dnsmasq_port_get)" = "53" ] ||
+		   [ "$redirect" = "dnsmasq-upstream" ]; then
+			local new_port
+			new_port="$(choose_alt_dns_port)"
+			if ! yaml_set_dns_port "$config_file" "$new_port"; then
+				logger -t AdGuardHome "cannot move AdGuardHome DNS port away from 53"
+				return 1
+			fi
+			logger -t AdGuardHome "DNS port conflict: moved AdGuardHome from 53 to $new_port for $redirect mode"
+			current_port="$new_port"
+		fi
+	fi
+
+	case "$redirect" in
+		redirect)
+			redirect_apply "$current_port" || return 1
+			;;
+		exchange)
+			if [ "$changed" = 1 ] || [ "$old_enabled" != "1" ]; then
+				exchange_apply "$config_file" || return 1
+			fi
+			current_port="$(yaml_get_dns_port "$config_file" 2>/dev/null)"
+			[ -n "$current_port" ] || current_port=0
+			;;
+		dnsmasq-upstream)
+			if [ "$changed" = 1 ] || [ "$old_enabled" != "1" ]; then
+				dnsmasq_forward_up "$current_port" || return 1
+			fi
+			;;
+	esac
+
+	if [ "$redirect" != "redirect" ]; then
+		nft_clear_rules
+		remove_firewall_include
+	fi
+
+	state_set "$redirect" "$current_port" 1
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Service helpers
+# ---------------------------------------------------------------------------
+
+isrunning() {
+	config_load "$CONFIGURATION"
+	_isrunning
+	local r=$?
+	if [ "$r" = "0" ]; then
+		echo "running"
+	elif [ "$r" = "1" ]; then
+		echo "not run"
+	else
+		echo "no bin"
+	fi
+	return $r
+}
+
+_isrunning() {
+	config_get binpath "$AGH_SECTION" binpath "$PROG"
+	[ ! -f "$binpath" ] && return 2
+	pgrep "${binpath##*/}" >/dev/null 2>&1 && return 0
+	return 1
+}
+
+force_reload() {
+	config_load "$CONFIGURATION"
+	if _isrunning; then
+		/etc/init.d/adguardhome reload
+	else
+		start
+	fi
+}
+
+get_tz() {
+	SET_TZ=""
+	local tz tzfile
+	[ -e "/etc/localtime" ] && return
+	for tzfile in /etc/TZ /var/etc/TZ; do
+		[ ! -e "$tzfile" ] && continue
+		tz="$(cat "$tzfile" 2>/dev/null)"
+	done
+	[ -n "$tz" ] && SET_TZ="$tz"
+}
+
+get_filesystem() {
+	local path="$1"
+	local mntpt=""
+	local fstype=""
+	local line mp fs
+
+	while IFS= read -r line; do
+		case "$line" in
+			/dev/root*|/dev/ubi0*|/dev/mtdblock*)
+				continue
+				;;
+		esac
+		mp="$(echo "$line" | awk '{print $2}')"
+		fs="$(echo "$line" | awk '{print $3}')"
+		case "$path" in
+			"$mp"*)
+				fstype="$fs"
+				mntpt="$mp"
+				break
+				;;
+		esac
+	done < /proc/mounts
+
+	if [ -z "$mntpt" ]; then
+		fstype="$(awk '$2=="/" {print $3}' /proc/mounts)"
+	fi
+	echo "$fstype"
+}
+
+restore() {
+	local work_dir backup_dir
+	config_get work_dir "$AGH_SECTION" work_dir "/var/lib/adguardhome"
+	config_get backup_dir "$AGH_SECTION" backup_dir "/etc/adguardhome"
+	[ -d "$backup_dir/data" ] && cp -u -r -f "$backup_dir/data" "$work_dir/"
+}
+
+backup() {
+	local backup_dir work_dir backup_files one cpret
+	config_get backup_dir "$AGH_SECTION" backup_dir "/etc/adguardhome"
+	mkdir -p "$backup_dir/data"
+	config_get work_dir "$AGH_SECTION" work_dir "/var/lib/adguardhome"
+	config_get backup_files "$AGH_SECTION" backup_files ""
+
+	for one in $backup_files; do
+		while : ; do
+			if [ -d "$backup_dir/data/$one" ]; then
+				cpret="$(cp -u -r -f "$work_dir/data/$one" "$backup_dir/data" 2>&1)"
+			else
+				cpret="$(cp -u -r -f "$work_dir/data/$one" "$backup_dir/data/$one" 2>&1)"
+			fi
+			echo "$cpret"
+			echo "$cpret" | grep -q "no space left on device"
+			if [ $? -eq 0 ]; then
+				echo "disk full, deleting querylog and retrying..."
+				del_querylog && continue
+				rm -rf "$backup_dir/data/filters"
+				rm -rf "$work_dir/data/filters" && continue
+				echo "backup failed"
+			fi
+			break
+		done
+	done
+}
+
+del_querylog() {
+	local backup_dir work_dir btarget wtarget
+	config_get backup_dir "$AGH_SECTION" backup_dir "/etc/adguardhome"
+	config_get work_dir "$AGH_SECTION" work_dir "/var/lib/adguardhome"
+
+	btarget="$(ls "$backup_dir/data" 2>/dev/null | grep "querylog.json" | sort -r | head -n1)"
+	wtarget="$(ls "$work_dir/data" 2>/dev/null | grep "querylog.json" | sort -r | head -n1)"
+
+	if [ "$btarget" = "$wtarget" ]; then
+		[ -z "$btarget" ] && return 1
+		rm -f "$work_dir/data/$wtarget"
+		rm -f "$backup_dir/data/$btarget"
+		return 0
+	fi
+
+	if [ "$btarget" \> "$wtarget" ]; then
+		rm -f "$backup_dir/data/$btarget"
+	else
+		rm -f "$work_dir/data/$wtarget"
+	fi
+	return 0
+}
+
+write_upprotect() {
+	local upprotect item path
+	config_get upprotect "$AGH_SECTION" upprotect ""
+	rm -f /lib/upgrade/keep.d/luci-app-adguardhome
+	if [ -z "$upprotect" ]; then
+		rm -f /lib/upgrade/keep.d/adguardhome-user
+		return 0
+	fi
+	mkdir -p /lib/upgrade/keep.d
+	{
+		for item in $upprotect; do
+			case "$item" in
+				'$binpath')
+					path="$(uci -q get "adguardhome.$AGH_SECTION.binpath")"
+					[ -n "$path" ] || path="$PROG"
+					echo "$path"
+					;;
+				'$configpath')
+					path="$(uci -q get "adguardhome.$AGH_SECTION.config_file")"
+					[ -n "$path" ] || path="/etc/adguardhome/adguardhome.yaml"
+					echo "$path"
+					;;
+				'$logfile')
+					path="$(uci -q get "adguardhome.$AGH_SECTION.logfile")"
+					[ -n "$path" ] && [ "$path" != "syslog" ] && echo "$path"
+					;;
+				'$workdir')
+					path="$(uci -q get "adguardhome.$AGH_SECTION.work_dir")"
+					[ -n "$path" ] || path="/var/lib/adguardhome"
+					echo "$path"
+					;;
+				'$workdir/'*)
+					path="$(uci -q get "adguardhome.$AGH_SECTION.work_dir")"
+					[ -n "$path" ] || path="/var/lib/adguardhome"
+					echo "$path/${item#\$workdir/}"
+					;;
+				*)
+					echo "$item"
+					;;
+			esac
+		done | sed '/^$/d' | sort -u
+	} > /lib/upgrade/keep.d/adguardhome-user
+}
+
+# ---------------------------------------------------------------------------
+# Crontab
+# ---------------------------------------------------------------------------
+
+do_crontab() {
+	local enabled crontab cronreload=0
+	local findstr default cronenable reload
+
+	config_get_bool enabled "$AGH_SECTION" enabled 0
+	config_get crontab "$AGH_SECTION" crontab ""
+
+	findstr="/usr/share/AdGuardHome/update_core.sh"
+	default="30 3 * * * /usr/share/AdGuardHome/update_core.sh"
+	if [ "$enabled" = "1" ] && [ "${crontab#*autoupdate}" != "$crontab" ]; then cronenable=1; else cronenable=0; fi
+	crontab_editor
+
+	findstr="tailto.sh.*querylog.json"
+	default="0 * * * * /usr/share/AdGuardHome/tailto.sh 2000 \$(uci get adguardhome.config.work_dir)/data/querylog.json"
+	if [ "$enabled" = "1" ] && [ "${crontab#*cutquerylog}" != "$crontab" ]; then cronenable=1; else cronenable=0; fi
+	crontab_editor
+
+	findstr="tailto.sh.*adguardhome.config.logfile"
+	default="30 3 * * * /usr/share/AdGuardHome/tailto.sh 2000 \$(uci get adguardhome.config.logfile)"
+	if [ "$enabled" = "1" ] && [ "${crontab#*cutruntimelog}" != "$crontab" ]; then cronenable=1; else cronenable=0; fi
+	crontab_editor
+
+	findstr="/usr/share/AdGuardHome/addhost.sh"
+	default="0 * * * * /usr/share/AdGuardHome/addhost.sh"
+	if [ "$enabled" = "1" ] && [ "${crontab#*autohost}" != "$crontab" ]; then cronenable=1; else cronenable=0; fi
+	crontab_editor
+
+	[ "$cronreload" -gt 0 ] && /etc/init.d/cron restart >/dev/null 2>&1
+}
+
+crontab_editor() {
+	local line
+	local reload=""
+	line="$(grep "$findstr" "$CRON_FILE" 2>/dev/null | head -n1)"
+
+	if [ "${line#\#}" != "$line" ]; then
+		if [ "$cronenable" = "1" ]; then
+			sed -i "\|$findstr|d" "$CRON_FILE"
+			echo "${line#\#}" >> "$CRON_FILE"
+			cronreload=$((cronreload + 1))
+		fi
+	else
+		if [ "$cronenable" = "1" ]; then
+			if [ -z "$line" ]; then
+				line="$default"
+				reload=1
+			fi
+			if [ -n "$reload" ]; then
+				sed -i "\|$findstr|d" "$CRON_FILE"
+				echo "$line" >> "$CRON_FILE"
+				cronreload=$((cronreload + 1))
+			fi
+		elif [ -n "$line" ]; then
+			sed -i "\|$findstr|d" "$CRON_FILE"
+			echo "#$line" >> "$CRON_FILE"
+			cronreload=$((cronreload + 1))
+		fi
+	fi
+}
+
+test_crontab() {
+	config_load "$CONFIGURATION"
+	do_crontab
+}
+
+testbackup() {
+	config_load "$CONFIGURATION"
+	if [ "$1" = "backup" ]; then
+		backup
+	elif [ "$1" = "restore" ]; then
+		restore
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# procd service
+# ---------------------------------------------------------------------------
+
+boot() {
+	local enabled waitonboot
+	config_load "$CONFIGURATION"
+	config_get_bool enabled "$AGH_SECTION" enabled 0
+	config_get_bool waitonboot "$AGH_SECTION" waitonboot 0
+	if [ "$enabled" = "1" ] && [ "$waitonboot" = "1" ]; then
+		ADGUARDHOME_BOOT=1
+	else
+		# [意图] waitonboot=0 时服务可能早于 IPv6 就绪启动；首次接口 up 后
+		# 自动重启一次，确保显式绑定 :: 的实例在开机后也能监听 IPv6。
+		# [Intent] With waitonboot=0 AGH may start before IPv6 is ready; restart
+		# once on an interface-up event so the explicit :: bind takes effect.
+		[ "$enabled" = "1" ] && [ -e /proc/net/if_inet6 ] && ADGUARDHOME_IFUP_RESTART=1
+	fi
+	start "$@"
+}
+
+start_service() {
+	rm -f /var/run/AdGserverdis /var/run/AdGredir
+	config_load "$CONFIGURATION"
+
+	local config_name="$AGH_SECTION"
+	local config config_file workdir work_dir binpath enabled redirect httpport
+	local logfile user group verbose gc maxprocs memlimit hashpass crontab
+	local backup_files upprotect waitonboot
+	local config_dir
+
+	uci_validate_section 'adguardhome' 'adguardhome' "$config_name" \
+		'enabled:bool:0' \
+		'binpath:string:/usr/bin/AdGuardHome' \
+		'config:string' \
+		'config_file:string:/etc/adguardhome/adguardhome.yaml' \
+		'workdir:string' \
+		'work_dir:string:/var/lib/adguardhome' \
+		'httpport:uinteger:3000' \
+		'redirect:string:none' \
+		'logfile:string' \
+		'user:string:adguardhome' \
+		'group:string:adguardhome' \
+		'verbose:bool:0' \
+		'gc:uinteger:0' \
+		'maxprocs:uinteger:0' \
+		'memlimit:uinteger:0' \
+		'hashpass:string' \
+		'crontab:string' \
+		'backup_dir:string:/etc/adguardhome' \
+		'backup_files:string' \
+		'upprotect:string' \
+		'waitonboot:bool:0' \
+		'old_redirect:string:none' \
+		'old_port:string:0' \
+		'old_enabled:string:0' \
+		'jail_mount:list(string)' \
+		'jail_mount_rw:list(string)'
+
+	# Legacy option names / 兼容旧选项名
+	[ -n "$config" ] && config_file="$config"
+	[ -n "$workdir" ] && work_dir="$workdir"
+	[ -n "$config_file" ] || config_file="/etc/adguardhome/adguardhome.yaml"
+	[ -n "$work_dir" ] || work_dir="/var/lib/adguardhome"
+	[ -n "$binpath" ] || binpath="$PROG"
+	[ -n "$user" ] || user="adguardhome"
+	[ -n "$group" ] || group="adguardhome"
+
+	if [ -n "$ADGUARDHOME_BOOT" ]; then
+		# [意图] waitonboot=1 时先恢复 DNS 归属，等接口 up 的 raw trigger 再真正启动。
+		_do_redirect 0
+		return 0
+	fi
+
+	if [ "$enabled" != "1" ]; then
+		_do_redirect 0
+		do_crontab
+		write_upprotect
+		return 1
+	fi
+
+	case "$config_file" in
+		/*) ;;
+		*)
+			logger -t AdGuardHome "config_file must be an absolute path: $config_file"
+			return 1
+			;;
+	esac
+	config_dir="$(dirname "$config_file")"
+	if [ "$config_dir" = "/etc" ] || [ "$config_dir" = "/" ] || [ "$config_dir" = "." ]; then
+		logger -t AdGuardHome "config_file must be stored in its own directory, not '$config_dir'"
+		return 1
+	fi
+
+	mkdir -m 0700 -p "$config_dir" || return 1
+	mkdir -m 0700 -p "$work_dir" || return 1
+	chmod 0700 "$work_dir" 2>/dev/null
+	if [ -n "$user" ] && [ -n "$group" ]; then
+		chown -R "$user":"$group" "$config_dir" "$work_dir" 2>/dev/null
+	fi
+
+	if [ ! -s "$config_file" ]; then
+		cp -f /usr/share/AdGuardHome/AdGuardHome_template.yaml "$config_file" || return 1
+		chmod 600 "$config_file" 2>/dev/null
+		[ -n "$user" ] && [ -n "$group" ] && chown "$user":"$group" "$config_file" 2>/dev/null
+	fi
+	if ! yaml_ensure_ipv6_bind "$config_file"; then
+		logger -t AdGuardHome "failed to ensure IPv6 DNS listen address in $config_file"
+	fi
+
+	if [ -n "$hashpass" ]; then
+		if yaml_set_user_password "$config_file" "$hashpass"; then
+			uci -q set "adguardhome.$config_name.hashpass="
+			uci -q commit adguardhome
+		else
+			logger -t AdGuardHome "cannot apply hashpass: users password not found in $config_file"
+		fi
+	fi
+
+	# Restore workdir only when data directory is missing or empty / 数据目录为空时恢复。
+	if [ -n "$backup_files" ]; then
+		if [ ! -d "$work_dir/data" ] || [ -z "$(ls -A "$work_dir/data" 2>/dev/null)" ]; then
+			restore
+		fi
+	fi
+	# [意图] AGH 要求 data 目录仅属主可访问（0700）；旧版 mkdir -p 会留下 0755 并产生启动告警。
+	mkdir -m 0700 -p "$work_dir/data"
+	chmod 0700 "$work_dir/data" 2>/dev/null
+	if [ -n "$user" ] && [ -n "$group" ]; then
+		chown "$user":"$group" "$work_dir/data" 2>/dev/null
+	fi
+
+	local cwdfs jffs2_tmp=0
+	cwdfs="$(get_filesystem "$work_dir")"
+	if [ "$cwdfs" = "jffs2" ]; then
+		jffs2_tmp=1
+		mkdir -p /tmp/adg_tmp
+		for db in stats.db sessions.db; do
+			touch "$work_dir/data/$db" 2>/dev/null
+			[ -L "$work_dir/data/$db" ] || mv -f "$work_dir/data/$db" "/tmp/adg_tmp/$db" 2>/dev/null
+			[ -e "/tmp/adg_tmp/$db" ] || touch "/tmp/adg_tmp/$db"
+			ln -sf "/tmp/adg_tmp/$db" "$work_dir/data/$db"
+		done
+		[ -n "$user" ] && [ -n "$group" ] && chown -R "$user":"$group" /tmp/adg_tmp 2>/dev/null
+	fi
+
+	if [ ! -f "$binpath" ]; then
+		_do_redirect 0
+		do_crontab
+		write_upprotect
+		/usr/share/AdGuardHome/update_core.sh >/tmp/AdGuardHome_update.log 2>&1 &
+		return 1
+	fi
+
+	# Prepare logfile before entering the jail / jail 前准备日志文件。
+	local log_arg="syslog" logfile_is_file=0
+	if [ -n "$logfile" ] && [ "$logfile" != "syslog" ]; then
+		case "$logfile" in
+			/*)
+				log_arg="$logfile"
+				logfile_is_file=1
+				;;
+			*)
+				logger -t AdGuardHome "logfile must be an absolute path or 'syslog': $logfile"
+				;;
+		esac
+	fi
+	if [ "$logfile_is_file" = 1 ]; then
+		mkdir -p "$(dirname "$logfile")" 2>/dev/null
+		touch "$logfile" 2>/dev/null
+		chmod 600 "$logfile" 2>/dev/null
+		[ -n "$user" ] && [ -n "$group" ] && chown "$user":"$group" "$logfile" 2>/dev/null
+	fi
+
+	# Apply redirect / exchange / dnsmasq-upstream before starting AGH.
+	if ! _do_redirect 1; then
+		logger -t AdGuardHome "failed to apply redirect mode '$redirect'"
+		return 1
+	fi
+
+	write_upprotect
+	do_crontab
+
+	local web_addr
+	web_addr="$(get_web_addr "$config_file" "$httpport")"
+	[ -n "$web_addr" ] || web_addr="0.0.0.0:3000"
+
+	get_tz
+
+	procd_open_instance adguardhome
+	procd_set_param command "$binpath"
+	procd_append_param command --config "$config_file"
+	procd_append_param command --logfile "$log_arg"
+	procd_append_param command --no-check-update
+	[ "$verbose" = 1 ] && procd_append_param command --verbose
+	procd_append_param command --work-dir "$work_dir"
+	procd_append_param command --web-addr "$web_addr"
+
+	[ -n "$SET_TZ" ] && procd_append_param env TZ="$SET_TZ"
+	[ "$gc" -gt 0 ] 2>/dev/null && procd_append_param env GOGC="$gc"
+	[ "$maxprocs" -gt 0 ] 2>/dev/null && procd_append_param env GOMAXPROCS="$maxprocs"
+	[ "$memlimit" -gt 0 ] 2>/dev/null && procd_append_param env GOMEMLIMIT="${memlimit}MiB"
+
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	[ -n "$user" ] && procd_set_param user "$user"
+	[ -n "$group" ] && procd_set_param group "$group"
+	procd_set_param capabilities '/etc/capabilities/adguardhome.json'
+	procd_set_param no_new_privs 1
+	procd_set_param respawn
+	procd_set_param limits core="unlimited" nofile="65535 65535"
+
+	# log is needed for logging to syslog instead of stdout
+	# procfs is needed to readlink /proc/self/exe
+	procd_add_jail adguardhome log procfs
+	procd_add_jail_mount_rw "$config_dir"
+	procd_add_jail_mount_rw "$work_dir"
+	procd_add_jail_mount '/etc/hosts'
+	procd_add_jail_mount '/etc/ssl/certs'
+	[ "$logfile_is_file" = 1 ] && procd_add_jail_mount_rw "$logfile"
+	[ "$jffs2_tmp" = 1 ] && procd_add_jail_mount_rw /tmp/adg_tmp
+
+	config_list_foreach "$config_name" jail_mount procd_add_jail_mount
+	config_list_foreach "$config_name" jail_mount_rw procd_add_jail_mount_rw
+
+	# 兼容旧 newline-separated option 格式；必须在当前 shell 内展开。
+	local jm jmrw _mp _ifs
+	jm="$(uci -q get "adguardhome.$config_name.jail_mount" 2>/dev/null)"
+	case "$jm" in
+		*"
+"*)
+			_ifs="$IFS"; IFS='
+'
+			for _mp in $jm; do
+				[ -n "$_mp" ] && procd_add_jail_mount "$_mp"
+			done
+			IFS="$_ifs"
+			;;
+	esac
+	jmrw="$(uci -q get "adguardhome.$config_name.jail_mount_rw" 2>/dev/null)"
+	case "$jmrw" in
+		*"
+"*)
+			_ifs="$IFS"; IFS='
+'
+			for _mp in $jmrw; do
+				[ -n "$_mp" ] && procd_add_jail_mount_rw "$_mp"
+			done
+			IFS="$_ifs"
+			;;
+	esac
+
+	procd_close_instance
+	echo "AdGuardHome service enabled"
+}
+
+stop_service() {
+	config_load "$CONFIGURATION"
+	_do_redirect 0
+	do_crontab
+	config_get backup_files "$AGH_SECTION" backup_files ""
+	[ -n "$backup_files" ] && backup
+	rm -f /var/run/AdGlucitest /var/run/AdGredir
+	echo "AdGuardHome service disabled"
+	touch /var/run/AdGserverdis
+}
+
+reload_service() {
+	stop_service
+	procd_kill "$CONFIGURATION" 2>/dev/null
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "$CONFIGURATION"
+	if [ -n "$ADGUARDHOME_BOOT" ] || [ -n "$ADGUARDHOME_IFUP_RESTART" ]; then
+		# Wait for interfaces to be up before starting AdGuard Home for real.
+		procd_add_raw_trigger 'interface.*.up' 5000 /etc/init.d/adguardhome restart
+	fi
+}

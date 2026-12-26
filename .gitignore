@@ -1,0 +1,6 @@
+# Local package artifacts / 本地构建产物
+*.apk
+*.ipk
+build/
+__pycache__/
+*.pyc

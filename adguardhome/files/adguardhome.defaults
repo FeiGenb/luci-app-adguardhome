@@ -1,0 +1,208 @@
+#!/bin/sh
+#
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# [意图] 首次安装/升级时完成三类迁移：
+#   1) 旧 luci 包的 /etc/config/AdGuardHome（AdGuardHome.AdGuardHome.*）
+#   2) 旧官方路径 /etc/AdGuardHome.yaml 或 /etc/adguardhome.yaml
+#   3) 清理旧大写 init / uci-defaults / 防火墙 include / 运行时残留
+# [约束] 已存在的 adguardhome.config.* 用户值优先保留；仅当本包默认值
+# 与旧值冲突时才用旧值覆盖，以兼容从旧包升级到本包后首次安装默认配置的场景。
+
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+LEGACY_UCI=/etc/config/AdGuardHome
+LEGACY_UCI_BAK=/etc/config/AdGuardHome.migrated
+CFG_DEFAULT=/etc/adguardhome/adguardhome.yaml
+
+# 还原 preinst 副本：防止旧 luci 包先被升级/卸载时删掉 /etc/AdGuardHome.yaml。
+if [ -f /tmp/adguardhome-preupgrade/adguardhome.uci ] && [ ! -f /etc/config/adguardhome ]; then
+	cp -p /tmp/adguardhome-preupgrade/adguardhome.uci /etc/config/adguardhome 2>/dev/null
+fi
+if [ -f /tmp/adguardhome-preupgrade/AdGuardHome.uci ] && [ ! -f /etc/config/AdGuardHome ]; then
+	cp -p /tmp/adguardhome-preupgrade/AdGuardHome.uci /etc/config/AdGuardHome 2>/dev/null
+fi
+for f in AdGuardHome.yaml adguardhome.yaml; do
+	if [ -f "/tmp/adguardhome-preupgrade/$f" ] && [ ! -f "/etc/$f" ]; then
+		cp -p "/tmp/adguardhome-preupgrade/$f" "/etc/$f" 2>/dev/null
+	fi
+done
+
+get_section() {
+	uci -q show "$1" 2>/dev/null |
+		sed -n "s/^$1\.\([^.]*\)=$2\$/\1/p" | head -n 1
+}
+
+SECTION="$(get_section adguardhome adguardhome)"
+[ -n "$SECTION" ] || SECTION=config
+
+# 停掉旧大写 init 管理的进程，避免与新服务抢 53/3000 端口。
+if [ -x /etc/init.d/AdGuardHome ]; then
+	/etc/init.d/AdGuardHome stop >/dev/null 2>&1
+	/etc/init.d/AdGuardHome disable >/dev/null 2>&1
+fi
+
+# ---------------------------------------------------------------------------
+# 1. Legacy UCI /etc/config/AdGuardHome
+# ---------------------------------------------------------------------------
+
+merge_opt() {
+	local old="$1" new="$2" def="$3"
+	local val cur
+	val="$(uci -q get "AdGuardHome.$LEGACY_SEC.$old")"
+	[ -n "$val" ] || return 0
+	cur="$(uci -q get "adguardhome.$SECTION.$new")"
+	if [ -z "$cur" ] || [ "$cur" = "$def" ]; then
+		[ "$cur" = "$val" ] && return 0
+		uci -q set "adguardhome.$SECTION.$new=$val"
+	elif [ "$cur" != "$val" ]; then
+		echo "AdGuardHome: keep existing adguardhome.$SECTION.$new='$cur' (legacy '$val' not applied)"
+	fi
+}
+
+merge_list() {
+	local old="$1" new="$2" entries entry
+	entries="$(uci -q get "AdGuardHome.$LEGACY_SEC.$old")"
+	[ -n "$entries" ] || return 0
+	for entry in $entries; do
+		if ! uci -q show "adguardhome.$SECTION.$new" 2>/dev/null | grep -Fq "'$entry'"; then
+			uci -q add_list "adguardhome.$SECTION.$new=$entry"
+		fi
+	done
+}
+
+if [ -f "$LEGACY_UCI" ]; then
+	LEGACY_SEC="$(get_section AdGuardHome AdGuardHome)"
+	[ -n "$LEGACY_SEC" ] || LEGACY_SEC=AdGuardHome
+
+	if uci -q show "AdGuardHome.$LEGACY_SEC" >/dev/null 2>&1; then
+		echo "AdGuardHome: migrating legacy UCI config from /etc/config/AdGuardHome"
+
+		uci -q show "adguardhome.$SECTION" >/dev/null 2>&1 ||
+			uci -q set "adguardhome.$SECTION=adguardhome"
+
+		merge_opt enabled enabled 0
+		merge_opt binpath binpath /usr/bin/AdGuardHome
+		merge_opt configpath config_file "$CFG_DEFAULT"
+		merge_opt workdir work_dir /var/lib/adguardhome
+		merge_opt httpport httpport 3000
+		merge_opt redirect redirect none
+		merge_opt logfile logfile /tmp/AdGuardHome.log
+		merge_opt verbose verbose 0
+		merge_opt user user adguardhome
+		merge_opt group group adguardhome
+		merge_opt waitonboot waitonboot 0
+		merge_opt gc gc 0
+		merge_opt maxprocs maxprocs 0
+		merge_opt memlimit memlimit 0
+		merge_opt upxflag upxflag ""
+		merge_opt release_channel release_channel stable
+		merge_opt crontab crontab ""
+		merge_opt hashpass hashpass ""
+		merge_opt backupwdpath backup_dir /etc/adguardhome
+		merge_opt backupfile backup_files ""
+		merge_opt upprotect upprotect ""
+		merge_opt advanced_settings advanced_settings 0
+		merge_list jail_mount jail_mount
+		merge_list jail_mount_rw jail_mount_rw
+
+		uci -q commit adguardhome
+		mv -f "$LEGACY_UCI" "$LEGACY_UCI_BAK" 2>/dev/null
+		echo "AdGuardHome: legacy UCI config saved as $LEGACY_UCI_BAK"
+	fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2. YAML config path / legacy /etc/AdGuardHome.yaml
+# ---------------------------------------------------------------------------
+
+USER="$(uci -q get "adguardhome.$SECTION.user")"
+[ -n "$USER" ] || USER=adguardhome
+GROUP="$(uci -q get "adguardhome.$SECTION.group")"
+[ -n "$GROUP" ] || GROUP=adguardhome
+
+CFG="$(uci -q get "adguardhome.$SECTION.config_file")"
+[ -n "$CFG" ] || CFG="$CFG_DEFAULT"
+
+# 把直接放在 /etc 下的旧配置迁到独立目录，否则新 init 会因安全约束拒绝启动。
+case "$CFG" in
+	/etc/*)
+		if [ "$CFG" != "$CFG_DEFAULT" ] && [ "$(dirname "$CFG")" = "/etc" ]; then
+			if [ -s "$CFG_DEFAULT" ] && [ -s "$CFG" ]; then
+				cp -p "$CFG_DEFAULT" "$CFG_DEFAULT.bak" 2>/dev/null
+			fi
+			mkdir -m 0700 -p "$(dirname "$CFG_DEFAULT")"
+			if [ -f "$CFG" ]; then
+				mv -f "$CFG" "$CFG_DEFAULT" 2>/dev/null || cp -p "$CFG" "$CFG_DEFAULT" 2>/dev/null
+				echo "AdGuardHome: migrated config from $CFG to $CFG_DEFAULT"
+			fi
+			CFG="$CFG_DEFAULT"
+			uci -q set "adguardhome.$SECTION.config_file=$CFG"
+		fi
+		;;
+esac
+
+# 没有有效配置时，从旧官方路径接管。
+if [ ! -s "$CFG" ]; then
+	for old in /etc/AdGuardHome.yaml /etc/adguardhome.yaml; do
+		if [ -s "$old" ]; then
+			mkdir -m 0700 -p "$(dirname "$CFG")"
+			mv -f "$old" "$CFG" 2>/dev/null || cp -p "$old" "$CFG" 2>/dev/null
+			echo "AdGuardHome: migrated config from $old to $CFG"
+			uci -q set "adguardhome.$SECTION.config_file=$CFG"
+			break
+		fi
+	done
+elif [ "$CFG" = "$CFG_DEFAULT" ] && [ -s /etc/AdGuardHome.yaml ]; then
+	# 当前生效配置已经是新路径，旧文件只作为备份保留，避免误删。
+	mv -f /etc/AdGuardHome.yaml /etc/AdGuardHome.yaml.migrated 2>/dev/null
+	echo "AdGuardHome: old config saved as /etc/AdGuardHome.yaml.migrated"
+fi
+
+[ -s "$CFG" ] && chmod 600 "$CFG" 2>/dev/null
+[ -s "$CFG" ] && chown "$USER:$GROUP" "$CFG" 2>/dev/null
+if [ "$(dirname "$CFG")" = "/etc/adguardhome" ]; then
+	chmod 700 /etc/adguardhome 2>/dev/null
+	chown "$USER:$GROUP" /etc/adguardhome 2>/dev/null
+fi
+uci -q commit adguardhome
+
+# ---------------------------------------------------------------------------
+# 3. Cleanup legacy service wiring / firewall include / runtime flags
+# ---------------------------------------------------------------------------
+
+rm -f /etc/init.d/AdGuardHome
+rm -f /etc/rc.d/S*AdGuardHome /etc/rc.d/K*AdGuardHome
+rm -f /etc/uci-defaults/40_luci-adguardhome-migrate
+rm -f /etc/config/AdGuardHome.apk-new /etc/config/adguardhome.apk-new
+rm -f /var/run/AdGredir /var/run/AdGlucitest /var/run/AdGserverdis
+rm -f /var/run/AdGuardHomesyslog
+rm -f /lib/upgrade/keep.d/luci-app-adguardhome
+
+# 旧 init 的 include 由新 init 在 start_service 中重建。
+if uci -q show firewall.AdGuardHome >/dev/null 2>&1; then
+	uci -q delete firewall.AdGuardHome
+	uci -q commit firewall
+fi
+
+# ---------------------------------------------------------------------------
+# 4. 启动/清理服务
+# ---------------------------------------------------------------------------
+
+enabled="$(uci -q get "adguardhome.$SECTION.enabled")"
+if [ "$enabled" = "1" ]; then
+	[ -x /etc/init.d/adguardhome ] && /etc/init.d/adguardhome enable >/dev/null 2>&1
+	if /etc/init.d/adguardhome running >/dev/null 2>&1; then
+		/etc/init.d/adguardhome restart >/dev/null 2>&1
+	else
+		/etc/init.d/adguardhome start >/dev/null 2>&1
+	fi
+else
+	# 清理旧版可能留下的 redirect / iptables / firewall include 状态。
+	if [ -x /etc/init.d/adguardhome ]; then
+		/etc/init.d/adguardhome stop >/dev/null 2>&1
+		/etc/init.d/adguardhome do_redirect 0 >/dev/null 2>&1
+	fi
+fi
+
+exit 0

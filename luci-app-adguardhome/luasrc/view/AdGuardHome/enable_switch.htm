@@ -1,0 +1,357 @@
+<%+AdGuardHome/head%>
+<%+cbi/valueheader%>
+<%
+	local value = self:cfgvalue(section)
+	local checked = value == "1"
+	local field_id = cbid
+%>
+<style>
+/* === 三态开关：ON / OFF / BUSY（带旋转动画）=== */
+/* === 3-state switch: ON / OFF / BUSY (with spinner) === */
+.adg-enable-wrap {
+	display: inline-flex;
+	align-items: center;
+	gap: 10px;
+	min-height: 30px;
+}
+.adg-service-switch {
+	position: relative;
+	width: 48px;
+	height: 26px;
+	border: 0;
+	border-radius: 999px;
+	background: rgba(128,128,128,.24);
+	padding: 2px;
+	box-shadow: none;
+	cursor: pointer;
+	vertical-align: middle;
+	transition: background .18s ease, opacity .18s ease;
+	outline: none;
+}
+.adg-service-switch:focus-visible {
+	box-shadow: 0 0 0 2px rgba(0,122,255,.4);
+}
+.adg-service-switch .adg-service-knob {
+	position: absolute;
+	top: 3px;
+	left: 3px;
+	width: 20px;
+	height: 20px;
+	border-radius: 50%;
+	background: rgba(255,255,255,.94);
+	box-shadow: 0 1px 4px rgba(0,0,0,.18);
+	transition: transform .18s ease, background .18s ease;
+}
+/* ON 状态 / ON state */
+.adg-service-switch.is-on {
+	background: rgba(74,160,101,.52);
+}
+.adg-service-switch.is-on .adg-service-knob {
+	transform: translateX(22px);
+}
+/* BUSY 状态：脉冲动画 / BUSY state: pulse animation */
+.adg-service-switch.is-busy {
+	opacity: .82;
+	cursor: wait;
+	animation: adg-pulse 1.2s ease-in-out infinite;
+}
+@keyframes adg-pulse {
+	0%, 100% { opacity: .82; }
+	50% { opacity: .45; }
+}
+/* 禁用状态 / Disabled state */
+.adg-service-switch:disabled {
+	opacity: .6;
+	cursor: not-allowed;
+}
+/* 状态文字 / Status text */
+.adg-enable-status {
+	font-size: 12px;
+	color: rgba(128,128,128,.86);
+	max-width: 260px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.adg-enable-status.is-error {
+	color: #b03030;
+	font-weight: 500;
+}
+</style>
+<div class="adg-enable-wrap">
+	<input type="hidden" data-update="change"<%=attr("id", field_id) .. attr("name", field_id) .. attr("value", checked and "1" or "0")%> />
+	<button type="button" class="adg-service-switch <%=checked and 'is-on' or 'is-off'%>"<%=attr("id", field_id .. ".switch") .. attr("aria-pressed", checked and "true" or "false")%> aria-label="<%:Enable%>">
+		<span class="adg-service-knob"></span>
+	</button>
+	<span class="adg-enable-status"<%=attr("id", field_id .. ".status")%>></span>
+</div>
+<script type="text/javascript">//<![CDATA[
+(function() {
+	var hidden = document.getElementById('<%=field_id%>');
+	var btn = document.getElementById('<%=field_id%>.switch');
+	var statusEl = document.getElementById('<%=field_id%>.status');
+	var current = hidden && hidden.value === '1';
+	var pollSerial = 0;
+	var lockTimer = null;          // 防僵死定时器 / Anti-deadlock timer
+	var MAX_LOCK_MS = 18000;       // 最大锁定时间 18s / Maximum lock time 18s
+	var POLL_MAX = 15;             // 最多轮询次数 / Max poll attempts
+	var POLL_INTERVAL = 1000;      // 轮询间隔 1s / Poll interval 1s
+
+	// ==================== 状态管理 / State Management ====================
+
+	// 设置开关视觉状态（不触发事件） / Set switch visual state (no events)
+	function setVisualState(state) {
+		// state: 'on', 'off', 'busy'
+		if (!btn) return;
+		btn.className = 'adg-service-switch is-' + state;
+		if (state === 'on') {
+			btn.setAttribute('aria-pressed', 'true');
+		} else if (state === 'off') {
+			btn.setAttribute('aria-pressed', 'false');
+		}
+		// busy 状态不改变 aria-pressed / busy state doesn't change aria-pressed
+	}
+
+	// 更新隐藏 input 值 / Update hidden input value
+	function setHiddenValue(on) {
+		current = !!on;
+		if (hidden)
+			hidden.value = current ? '1' : '0';
+	}
+
+	// 锁定按钮 + 设置防僵死定时器 / Lock button + set anti-deadlock timer
+	function lock(reason) {
+		if (!btn) return;
+		btn.disabled = true;
+		setVisualState('busy');
+		if (statusEl) {
+			statusEl.textContent = reason || '';
+			statusEl.className = 'adg-enable-status';
+		}
+		// 防僵死：超时后强制解锁 / Anti-deadlock: force unlock after timeout
+		clearLockTimer();
+		lockTimer = window.setTimeout(function() {
+			console.warn('[AdGuardHome] Lock timeout — force unlocking');
+			unlock(true);
+		}, MAX_LOCK_MS);
+	}
+
+	// 解锁按钮 / Unlock button
+	function unlock(forceSync) {
+		if (!btn) return;
+		clearLockTimer();
+		btn.disabled = false;
+		// 强制同步：向 API 查询真实状态 / Force sync: query real state from API
+		if (forceSync) {
+			XHR.get('<%=url([[admin]], [[services]], [[AdGuardHome]], [[status]])%>', null, function(_, data) {
+				if (data) applyStatus(data);
+				setVisualState(current ? 'on' : 'off');
+				if (statusEl) {
+					statusEl.textContent = '';
+					statusEl.className = 'adg-enable-status';
+				}
+			});
+		} else {
+			setVisualState(current ? 'on' : 'off');
+			if (statusEl) {
+				statusEl.textContent = '';
+				statusEl.className = 'adg-enable-status';
+			}
+		}
+	}
+
+	function clearLockTimer() {
+		if (lockTimer) {
+			window.clearTimeout(lockTimer);
+			lockTimer = null;
+		}
+	}
+
+	// ==================== 通知与状态展示 / Notifications & Status Display ====================
+
+	function notify(message, isError) {
+		// LuCI 通知系统 / LuCI notification system
+		if (window.L && L.ui && L.ui.addNotification) {
+			var p = document.createElement('p');
+			p.appendChild(document.createTextNode(message));
+			L.ui.addNotification(null, p);
+		} else {
+			// 回退 / Fallback
+			if (isError) console.error('[AdGuardHome]', message);
+		}
+		// 同时在按钮旁显示 / Also show next to the button
+		if (statusEl) {
+			statusEl.textContent = message;
+			statusEl.className = 'adg-enable-status' + (isError ? ' is-error' : '');
+		}
+	}
+
+	function updateStatusBar(data) {
+		var tb = document.getElementById('AdGuardHome_status');
+		if (!data || !tb) return;
+
+		if (data.running)
+			tb.innerHTML = '<em><b><font color=green>AdGuardHome <%:RUNNING%></font></b></em>';
+		else
+			tb.innerHTML = '<em><b><font color=red>AdGuardHome <%:NOT RUNNING%></font></b></em>';
+
+		if (data.redirect)
+			tb.innerHTML += '<em><b><font color=green><%:Redirected%></font></b></em>';
+		else
+			tb.innerHTML += '<em><b><font color=red><%:Not redirect%></font></b></em>';
+	}
+
+	// 根据 act_status 数据同步状态 / Sync state from act_status data
+	function applyStatus(data) {
+		if (!data) return;
+		setHiddenValue(data.running);
+		updateStatusBar(data);
+	}
+
+	// ==================== 轮询 / Polling ====================
+
+	function pollTarget(target, serial, left) {
+		if (serial !== pollSerial) {
+			// 本轮已被新操作取消 / This round was cancelled by a new operation
+			return;
+		}
+
+		XHR.get('<%=url([[admin]], [[services]], [[AdGuardHome]], [[status]])%>', null, function(_, statusData) {
+			if (serial !== pollSerial) return;
+
+			applyStatus(statusData);
+
+			// 目标达成 / Target reached
+			if (statusData && statusData.running === target) {
+				unlock(false);
+				return;
+			}
+
+			// 超时 / Timeout
+			if (left <= 0) {
+				// 操作失败：恢复状态 + 发送 revert 请求
+				// Operation failed: restore state + send revert request
+				var wasEnabling = target;
+				setHiddenValue(!target);
+				unlock(true); // 强制同步真实状态 / Force sync real state
+
+				var failMsg = wasEnabling
+					? '<%:AdGuardHome 启动失败（已等待 %d 秒），请检查系统日志 / AdGuardHome start failed (waited %d s), check system log%>'.replace('%d', POLL_MAX)
+					: '<%:AdGuardHome 停止失败（已等待 %d 秒）/ AdGuardHome stop failed (waited %d s)%>'.replace('%d', POLL_MAX);
+
+				notify(failMsg, true);
+
+				// 后端 revert / Backend revert
+				XHR.post('<%=url([[admin]], [[services]], [[AdGuardHome]], [[toggle]])%>',
+					{ enabled: !target ? 1 : 0, token: window.L && L.env ? L.env.token : '' },
+					function() {});
+				return;
+			}
+
+			// 继续轮询 / Continue polling
+			if (statusEl && left < POLL_MAX - 2) {
+				statusEl.textContent = (target ? '<%:正在启动...%> ' : '<%:正在停止...%> ') +
+					'(' + (POLL_MAX - left) + '/' + POLL_MAX + 's)';
+			}
+
+			window.setTimeout(function() {
+				pollTarget(target, serial, left - 1);
+			}, POLL_INTERVAL);
+		});
+	}
+
+	// ==================== 点击处理 / Click Handler ====================
+
+	if (!btn || !hidden) return;
+
+	btn.onclick = function(ev) {
+		if (ev) ev.preventDefault();
+
+		// 忙碌中忽略点击 / Ignore clicks while busy
+		if (btn.disabled) return;
+
+		var next = !current;
+		var previous = current;
+		var serial = ++pollSerial;
+
+		// 锁定 / Lock
+		lock(next ? '<%:正在启动...%>' : '<%:正在停止...%>');
+
+		// 发送 AJAX / Send AJAX
+		XHR.post('<%=url([[admin]], [[services]], [[AdGuardHome]], [[toggle]])%>',
+			{ enabled: next ? 1 : 0, token: window.L && L.env ? L.env.token : '' },
+			function(x, data) {
+
+			// 检查本轮是否已被取消 / Check if this round was cancelled
+			if (serial !== pollSerial) return;
+
+			// HTTP 错误 / HTTP error
+			if (!data && x) {
+				unlock(true);
+				var httpMsg = '<%:请求失败%> (HTTP ' + (x.status || '?') + ')';
+				if (x.status === 403) httpMsg += ' — <%:CSRF 验证失败，请刷新页面%>';
+				notify(httpMsg, true);
+				setHiddenValue(previous);
+				return;
+			}
+
+			// 后端返回失败 / Backend returned failure
+			if (data && !data.success) {
+				unlock(true);
+				setHiddenValue(data.enabled);
+				var errMsg = data.message || ('<%:操作失败%>');
+				// 附加诊断信息 / Append diagnostics
+				if (data.diag) errMsg += '\n' + data.diag;
+				notify(errMsg, true);
+				return;
+			}
+
+			// 后端返回成功 / Backend returned success
+			if (data && data.success) {
+				setHiddenValue(data.enabled);
+
+				// pending=true: 服务可能还在启动中，开始轮询
+				// pending=true: service may still be starting, begin polling
+				if (data.pending) {
+					pollTarget(next, serial, POLL_MAX);
+					return;
+				}
+
+				// 快速成功（如 stop 已完成）/ Quick success (e.g., stop completed)
+				applyStatus(data);
+				unlock(false);
+				return;
+			}
+
+			// 意外情况 / Unexpected
+			unlock(true);
+			notify('<%:未知错误%>', true);
+		});
+
+		return false;
+	};
+
+	// ==================== 初始化：同步真实状态 / Init: sync real state ====================
+	XHR.get('<%=url([[admin]], [[services]], [[AdGuardHome]], [[status]])%>', null, function(_, data) {
+		if (data) {
+			applyStatus(data);
+			setVisualState(current ? 'on' : 'off');
+		}
+	});
+
+	// 定期后台同步（每 10 秒），防止进程被外部启停导致界面不一致
+	// Periodic background sync (every 10s) to prevent UI inconsistency from external start/stop
+	window.setInterval(function() {
+		if (btn && !btn.disabled) {
+			XHR.get('<%=url([[admin]], [[services]], [[AdGuardHome]], [[status]])%>', null, function(_, data) {
+				if (data) {
+					applyStatus(data);
+					setVisualState(current ? 'on' : 'off');
+				}
+			});
+		}
+	}, 10000);
+})();
+//]]>
+</script>
+<%+cbi/valuefooter%>
